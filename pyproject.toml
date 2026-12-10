@@ -1,6 +1,6 @@
 [project]
 name = "function-calling-suite"
-version = "0.1.1"
+version = "0.1.2"
 description = "Dify agent strategies for native function calling (tool calling) with caller-controlled conversation history"
 readme = "README.md"
 license = { file = "LICENSE" }

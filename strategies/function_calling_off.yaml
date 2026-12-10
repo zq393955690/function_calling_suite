@@ -89,7 +89,7 @@ parameters:
     required: false
     default: 64
     min: 1
-    max: 200
+    max: 512
     label:
       en_US: Max history tokens (K)
       zh_Hans: 历史 token 上限（K）

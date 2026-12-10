@@ -1,7 +1,7 @@
 # Privacy Policy
 
 **Plugin:** Function Calling Agent Strategies (`function_calling_suite`)
-**Last updated:** 2026-11-25
+**Last updated:** 2026-12-10
 
 This policy describes the data handling performed by this plugin. The Dify deployment that runs the plugin, and the model and tool providers configured in that deployment, have their own privacy policies.
 
@@ -33,10 +33,12 @@ The transcript is used only to replay previous turns to the model when the selec
 
 The plugin bounds the stored transcript as follows:
 
-- it keeps a multiple of the configured replay window: 3x `history_turns`, with a floor of 30 turns and an absolute cap of 500 turns;
-- it keeps a character budget derived from `max_history_tokens_k`, with a floor of 20,000 characters and an absolute cap of 2,000,000 characters of message content;
-- retention trimming uses 1.5x hysteresis, so the store can temporarily exceed a target before old whole turns are removed;
-- each stored message is capped at 8,000 characters, keeping the head and tail of longer content.
+- it targets a multiple of the configured replay window: 3x `history_turns`, with a floor of 30 turns and a cap of 100 turns; turn retention uses 1.5x hysteresis, so up to 150 turns may remain at the cap before a turn-count trim starts;
+- it keeps a character budget derived from `max_history_tokens_k` as 5x the token budget, with a floor of 20,000 and a cap of 1,666,666 characters; the count includes message content and tool-call arguments;
+- character retention uses a smooth hysteresis: 1.5x at the default 320,000-character target, tightening to 1.1x at the 1,666,666-character cap; a trim starts only above `floor(target x factor)` and removes whole turns until the transcript is at or below the target;
+- message content and tool-call arguments are stored in full; the plugin does not truncate individual messages before persistence.
+
+Messages already stored by version 0.1.1 may have been truncated to 8,000 characters. Those older copies cannot be restored; version 0.1.2 and later store full content.
 
 Replay itself is bounded by `history_turns` and `max_history_tokens_k` for the current run. Lowering either parameter limits future replay, while the retained transcript is trimmed according to the rules above.
 
@@ -68,7 +70,7 @@ The plugin declares the following Dify permissions:
 
 - **Model:** invoke the model selected in the Agent node.
 - **Tool:** invoke the tools supplied to the Agent node.
-- **Storage:** persist transcripts, up to 200 MB.
+- **Storage:** persist transcripts, up to 1 GiB as declared in the manifest. The effective limit is the smaller of this declaration and the Dify deployment's plugin daemon limit (default 100 MiB).
 
 The plugin does not request endpoint, app, or other permissions and does not contain hardcoded credentials or API keys.
 

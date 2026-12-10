@@ -1,4 +1,4 @@
-version: 0.1.1
+version: 0.1.2
 type: plugin
 author: "zq393955690"
 name: "function_calling_suite"
@@ -22,7 +22,7 @@ resource:
       llm: true
     storage:
       enabled: true
-      size: 209715200
+      size: 1073741824
 plugins:
   agent_strategies:
     - "provider/agent.yaml"

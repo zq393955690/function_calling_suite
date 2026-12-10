@@ -13,6 +13,7 @@ Entries are plain dicts so they survive JSON round-trips in ``session.storage``:
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from dify_plugin.entities.model.message import (
@@ -24,32 +25,50 @@ from dify_plugin.entities.model.message import (
 
 KEY_PREFIX = "agent_transcript"
 
-MAX_MESSAGE_CHARS = 8000
 KEEP_TURNS_FACTOR = 3
 KEEP_CHARS_FACTOR = 5
-KEEP_TURNS_CAP = 500
-KEEP_CHARS_CAP = 2_000_000
-HYSTERESIS = 1.5
+KEEP_TURNS_CAP = 100
+KEEP_CHARS_CAP = 1_666_666
+KEEP_TURNS_HYSTERESIS = 1.5
+
+# 字符滞回随目标增大而收紧：默认目标 320,000 → 1.5x，最大目标
+# 1,666,666 → 1.1x，中间用余弦平滑。
+_CHAR_HYSTERESIS_LO = 1.1
+_CHAR_HYSTERESIS_HI = 1.5
+_CHAR_TARGET_AT_HI_HYSTERESIS = 320_000
+_CHAR_TARGET_AT_LO_HYSTERESIS = KEEP_CHARS_CAP
 
 
-def truncate_long_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Cap a single oversized message before it is persisted.
+def _char_hysteresis(keep_chars: int) -> float:
+    """Hysteresis factor for a character target (1.5x down to 1.1x)."""
+    if keep_chars <= _CHAR_TARGET_AT_HI_HYSTERESIS:
+        return _CHAR_HYSTERESIS_HI
+    if keep_chars >= _CHAR_TARGET_AT_LO_HYSTERESIS:
+        return _CHAR_HYSTERESIS_LO
 
-    The read-side budget can never drop a turn that is itself larger than the
-    whole budget, so the guard has to happen at write time. Head-heavy split:
-    conclusions and totals usually sit at the tail end of tool output.
-    """
-    for message in messages:
-        content = message.get("content")
-        if isinstance(content, str) and len(content) > MAX_MESSAGE_CHARS:
-            head = int(MAX_MESSAGE_CHARS * 0.7)
-            tail = MAX_MESSAGE_CHARS - head
-            message["content"] = (
-                content[:head]
-                + f"\n...[truncated, {len(content)} chars total]...\n"
-                + content[-tail:]
-            )
-    return messages
+    span = _CHAR_TARGET_AT_LO_HYSTERESIS - _CHAR_TARGET_AT_HI_HYSTERESIS
+    t = (keep_chars - _CHAR_TARGET_AT_HI_HYSTERESIS) / span
+    return _CHAR_HYSTERESIS_LO + (
+        _CHAR_HYSTERESIS_HI - _CHAR_HYSTERESIS_LO
+    ) * (1 + math.cos(math.pi * t)) / 2
+
+
+def _char_trim_trigger(keep_chars: int) -> int:
+    """First character count that triggers a trim; the value itself does not."""
+    return math.floor(keep_chars * _char_hysteresis(keep_chars))
+
+
+def _message_chars(message: dict[str, Any]) -> int:
+    total = len(str(message.get("content") or ""))
+    for call in message.get("tool_calls") or []:
+        arguments = (call.get("function") or {}).get("arguments") or ""
+        total += len(str(arguments))
+    return total
+
+
+def _transcript_chars(messages: list[dict[str, Any]]) -> int:
+    """Storage budget: content plus tool-call arguments, not JSON overhead."""
+    return sum(_message_chars(message) for message in messages)
 
 
 def _trim_for_storage(
@@ -58,16 +77,21 @@ def _trim_for_storage(
     keep_chars: int,
 ) -> list[dict[str, Any]]:
     positions = _user_positions(messages)
+    trim_trigger = _char_trim_trigger(keep_chars)
 
-    def total_chars() -> int:
-        return sum(len(str(m.get("content") or "")) for m in messages)
-
-    # Hysteresis: leave the history alone until it clearly outgrows the budget,
-    # so lowering the window does not wipe history on the very next turn.
-    if len(positions) <= keep_turns * HYSTERESIS and total_chars() <= keep_chars * HYSTERESIS:
+    # Hysteresis: leave the history alone until it clearly outgrows either
+    # target, so lowering the window does not wipe history on the next turn.
+    # Turn hysteresis is fixed at 1.5x; the character factor shrinks from
+    # 1.5x to 1.1x as the target grows.
+    if (
+        len(positions) <= keep_turns * KEEP_TURNS_HYSTERESIS
+        and _transcript_chars(messages) <= trim_trigger
+    ):
         return messages
 
-    while positions and (len(positions) > keep_turns or total_chars() > keep_chars):
+    while positions and (
+        len(positions) > keep_turns or _transcript_chars(messages) > keep_chars
+    ):
         if len(positions) <= 1:
             break
         messages = messages[positions[1]:]
@@ -197,6 +221,15 @@ def build_history(
     return [system_message, *to_prompt_messages(messages)]
 
 
+def _storage_limits(history_turns: int, max_history_tokens: int) -> tuple[int, int]:
+    keep_turns = min(max(history_turns * KEEP_TURNS_FACTOR, 30), KEEP_TURNS_CAP)
+    # 3x the replay token budget at ~0.6 tokens/char = 5x characters.
+    keep_chars = min(
+        max(max_history_tokens * KEEP_CHARS_FACTOR, 20_000), KEEP_CHARS_CAP
+    )
+    return keep_turns, keep_chars
+
+
 class TranscriptStore:
     """Per-conversation transcript in the plugin's persistent key-value store."""
 
@@ -226,20 +259,16 @@ class TranscriptStore:
         history_turns: int = 10,
         max_history_tokens: int = 64000,
     ) -> None:
-        """Persist the transcript, bounded by the configured window.
+        """Persist the complete transcript, bounded by the configured window.
 
-        Storage keeps a multiple of the window so a later increase still has
-        material to work with, but never more than the absolute caps.
+        Message content and tool-call arguments are stored intact; only whole
+        old turns are dropped. Storage keeps a multiple of the replay window so
+        a later increase still has material to work with.
         """
         if self._storage is None:
             return
 
-        messages = truncate_long_messages(messages)
-
-        keep_turns = min(max(history_turns * KEEP_TURNS_FACTOR, 30), KEEP_TURNS_CAP)
-        keep_chars = min(
-            max(max_history_tokens * KEEP_CHARS_FACTOR, 20_000), KEEP_CHARS_CAP
-        )
+        keep_turns, keep_chars = _storage_limits(history_turns, max_history_tokens)
         messages = _trim_for_storage(messages, keep_turns, keep_chars)
 
         try:

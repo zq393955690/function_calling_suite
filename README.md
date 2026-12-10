@@ -28,11 +28,30 @@ History is stored per Dify conversation. A Chatflow, or another app that supplie
 
 ## Requirements
 
-- Dify 1.11.2 or later.
+- Dify 1.11.2 or later. Dify 1.15.0 or later is recommended for the plugin storage-accounting and plugin icon proxy security fixes in recent releases.
 - A model that supports native function/tool calling.
 - Tools supplied to the Agent node. The strategy does not bundle any tools.
 - The plugin uses Dify's model invocation, tool invocation, and plugin storage APIs. No additional network connection, endpoint, or proxy configuration is required, and the plugin makes no direct outbound HTTP requests.
 - The plugin forwards tool-generated images. If a tool returns an image message whose text begins with `/files/`, the plugin may read that one local file to send it to the user; it does not otherwise access the filesystem and does not write files.
+
+### Plugin storage limit
+
+The manifest requests 1 GiB of plugin storage (`resource.permission.storage.size: 1073741824`), the largest value the manifest format accepts. The effective limit is the smaller of this declaration and the plugin daemon's `PERSISTENCE_STORAGE_MAX_SIZE`; the daemon default is 100 MiB.
+
+Self-hosted operators who need more than the default must set the daemon variable. Add it to the `plugin_daemon` service's `environment` block in `docker/docker-compose.yaml`, then recreate the daemon:
+
+```yaml
+services:
+  plugin_daemon:
+    environment:
+      PERSISTENCE_STORAGE_MAX_SIZE: ${PERSISTENCE_STORAGE_MAX_SIZE:-1073741824}
+```
+
+```bash
+docker compose up -d plugin_daemon
+```
+
+The variable is not present in the official compose files, and a Dify upgrade may replace the service definition, so reapply it after upgrading. Newer Dify releases use an env-file layout; set the same variable through the plugin-daemon env file there. The effective limit remains the smaller of the daemon value and the 1 GiB manifest declaration.
 
 ## Installation
 
@@ -42,7 +61,7 @@ Install **Function Calling Agent Strategies** from the Dify Marketplace, then ad
 
 ### From a local package
 
-1. Build or obtain `function_calling_suite-0.1.1.difypkg`.
+1. Build or obtain `function_calling_suite-0.1.2.difypkg`.
 2. In Dify, open **Plugins > Install Plugin > Install from local package**.
 3. Upload the package and enable the plugin.
 
@@ -60,7 +79,7 @@ All three strategies expose the same parameters.
 | `query` | Yes | - | Current user query. |
 | `files` | No | - | Files attached to the current turn. |
 | `history_turns` | No | `10` | Maximum number of turns replayed, range 1-100. One turn is one user message plus the assistant and tool messages that follow it. |
-| `max_history_tokens_k` | No | `64` | Replay budget in thousands of tokens, range 1-200. `64` means about 64,000 tokens. This is a rough character-based estimate, not a hard cap. |
+| `max_history_tokens_k` | No | `64` | Replay budget in thousands of tokens, range 1-512. `64` means about 64,000 tokens. This is a rough character-based estimate, not a hard cap. |
 | `maximum_iterations` | No | `3` | Maximum model/tool loop iterations, range 1-500. |
 
 In no-history mode, `history_turns` and `max_history_tokens_k` do not inject history. They only bound how much transcript is retained for a later switch to another strategy.
@@ -108,22 +127,26 @@ This means:
 
 ### Retention and replay
 
-- The stored transcript keeps a multiple of the replay window: 3x `history_turns`, with a floor of 30 turns and 500 turns as the absolute cap. It also uses a character budget derived from `max_history_tokens_k`, with a floor of 20,000 characters and a cap of 2,000,000 characters.
-- Retention trimming uses 1.5x hysteresis, so the store can temporarily exceed a target before old whole turns are removed.
-- A single stored message is capped at 8,000 characters. Longer content is shortened in the middle (70% head, 30% tail) before persistence.
+- The stored transcript targets a multiple of the replay window: 3x `history_turns`, with a floor of 30 turns and a cap of 100 turns. Turn retention uses 1.5x hysteresis, so at the 100-turn cap the store can hold up to 150 turns before a turn-count trim starts, unless the character target triggers first.
+- The stored character target is derived from `max_history_tokens_k` as 5x the token budget (3x tokens at the 0.6-token-per-character estimate), with a floor of 20,000 and a cap of 1,666,666 characters. The count includes message content and tool-call arguments, but not JSON structure.
+- Character retention uses a smooth hysteresis: 1.5x at the default 320,000-character target, tightening to 1.1x at the 1,666,666-character cap. A trim starts only above `floor(target x factor)` and removes whole turns until the transcript is at or below the target. With the default 64K token budget, the target is 320,000 characters and trimming starts above 480,000. At a 512K token setting, the character target is capped at 1,666,666 and trimming starts above 1,833,332.
+- Individual messages and tool-call arguments are stored in full; the plugin does not shorten a message before persistence.
 - Replay drops whole turns from the oldest side until the requested turn count and approximate token budget fit. A single newest turn is kept even if it alone exceeds the budget.
 - In Q&A text mode, assistant messages that contain tool calls are excluded together with their tool results so the model never receives orphaned tool calls.
 - In no-history mode, the transcript is recorded but not injected into the model prompt.
 
 ## Compatibility and limits
 
-- Plugin version: `0.1.1`.
-- Minimum Dify version: `1.11.2`.
+- Plugin version: `0.1.2`.
+- Minimum Dify version: `1.11.2`; recommended: `1.15.0` or later.
+- Plugin storage declaration: 1 GiB. The effective limit is the smaller of that declaration and the daemon's `PERSISTENCE_STORAGE_MAX_SIZE` (default 100 MiB). See [Plugin storage limit](#plugin-storage-limit).
 - Plugin runtime: Python 3.12, `amd64` and `arm64`.
 - The selected model must support native function calling. JSON-mode-only or text-only models are not supported by this strategy.
 - The token budget is an estimate (about 0.6 tokens per character); it is a guardrail, not an exact token count.
 - Conversation history is shared across Agent nodes that use this plugin within the same conversation. Use separate conversations or a different plugin if you need per-node isolation.
 - The transcript is stored only when Dify makes plugin storage available. Without storage, runs still work but no history is replayed.
+- Upgrading from 0.1.1: messages already stored by 0.1.1 may have been truncated to 8,000 characters. Those messages cannot be restored; saves made by 0.1.2 and later store full content.
+- There is no cross-conversation cleanup or delete UI. Per-conversation trimming only bounds each transcript; data for old conversations remains until the Dify deployment's plugin storage is cleared.
 
 ## Privacy
 

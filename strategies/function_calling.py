@@ -108,7 +108,7 @@ class FunctionCallingParams(BaseModel):
     context: list[ContextItem] | None = None
     conversation_id: str | None = None
     history_turns: int = 10
-    # 前端按千 token 显示，范围 1–200；这里换算成真实 token 数供预算裁剪使用。
+    # 前端按千 token 显示，范围 1–512；这里换算成真实 token 数供预算裁剪使用。
     max_history_tokens_k: int = 64
 
     @field_validator("files", mode="before")
@@ -126,7 +126,7 @@ class FunctionCallingParams(BaseModel):
     @field_validator("max_history_tokens_k", mode="before")
     @classmethod
     def clamp_max_history_tokens_k(cls, value: Any) -> int:
-        # 前端是 1–200 的滑块，空值、非法值和越界值都在这里兜底。
+        # 前端是 1–512 的滑块，空值、非法值和越界值都在这里兜底。
         if value is None or (isinstance(value, str) and not value.strip()):
             return 64
         try:
@@ -134,7 +134,7 @@ class FunctionCallingParams(BaseModel):
         except (TypeError, ValueError, OverflowError):
             # OverflowError：输入框可以粘贴 1e999 这类超出 float 范围的值。
             return 64
-        return max(1, min(200, number))
+        return max(1, min(512, number))
 
     @property
     def max_history_tokens(self) -> int:
